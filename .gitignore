@@ -1,0 +1,8 @@
+.venv/
+__pycache__/
+*.py[cod]
+.env
+*.log
+
+# Keep private evaluation configuration out of Git.
+judge_simulator.py
