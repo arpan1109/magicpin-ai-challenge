@@ -425,11 +425,37 @@ async def push_context(body: ContextBody) -> dict[str, Any]:
     if body.scope not in VALID_SCOPES:
         raise HTTPException(status_code=400, detail="invalid_scope")
     current = versions[body.scope].get(body.context_id, -1)
-    if body.version < current:
-        return {"accepted": False, "reason": "stale_version", "current_version": current}
-    contexts[body.scope][body.context_id] = body.payload
-    versions[body.scope][body.context_id] = body.version
-    return {"accepted": True, "ack_id": f"ack_{uuid.uuid4().hex[:10]}", "stored_at": datetime.now(timezone.utc).isoformat()}
+
+current = versions[body.scope].get(body.context_id, -1)
+
+# Reject older versions
+if body.version < current:
+    raise HTTPException(
+        status_code=409,
+        detail={
+            "accepted": False,
+            "reason": "stale_version",
+            "current_version": current
+        }
+    )
+
+# Duplicate version: idempotent no-op
+if body.version == current:
+    return {
+        "accepted": True,
+        "duplicate": True,
+        "current_version": current
+    }
+
+# Store new or updated context
+contexts[body.scope][body.context_id] = body.payload
+versions[body.scope][body.context_id] = body.version
+
+return {
+    "accepted": True,
+    "ack_id": f"ack_{uuid.uuid4().hex[:10]}",
+    "stored_at": datetime.now(timezone.utc).isoformat()
+}
 
 
 @app.post("/v1/tick")
