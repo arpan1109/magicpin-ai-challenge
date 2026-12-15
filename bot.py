@@ -361,19 +361,10 @@ def compose(category: dict[str, Any], merchant: dict[str, Any], trigger: dict[st
         topic = human_topic(payload.get("intent_topic"))
         locality = nested(merchant, "identity", "locality", default="your area")
         offer = active_offer(merchant)
-        if payload.get("intent_topic") == "corporate_bulk_thali_package":
-            body = f"{greeting}, here’s the first corporate-thali draft for {locality}: use your Weekday Lunch Thali @ ₹149 as the anchor, offer pre-order pickup/delivery for nearby offices, and collect one WhatsApp contact for a weekday menu."
-            body += " Your existing thali is already averaging 18 orders/day, so this extends a proven item instead of creating a new menu."
-            body += " Should I turn this into a one-page office pitch or a WhatsApp enquiry message first?"
-        elif payload.get("intent_topic") == "kids_yoga_summer_camp":
-            body = f"{greeting}, let’s make the Mylapore kids-yoga summer camp a 4-week, 3-classes-per-week program for ages 7–12 at ₹2,499—the structure already discussed."
-            body += " Position the small-class format as the parent benefit, then use one WhatsApp enquiry link for Saturday-morning trials."
-            body += " Want the parent WhatsApp message or the Google Business Profile post drafted first?"
-        else:
-            body = f"{greeting}, for {topic} in {locality}, here is the workable first version: one clear audience, a fixed duration, and a single WhatsApp enquiry path."
-            if offer:
-                body += f" We can keep the entry point consistent with your active {offer}."
-            body += " Tell me the constraint that matters most—price, timing, or capacity—and I’ll tailor the draft."
+        body = f"{greeting}, for {topic} in {locality}, here is a starting point: identify your audience and provide one enquiry path."
+        if offer:
+            body += f" Your active offer is {offer}."
+        body += " What price, timing and capacity would you like to use?"
         return result(body, "open_ended", send_as, suppression, "Merchant explicitly expressed planning intent, so the bot provides an immediate usable framework instead of re-qualifying.")
 
     if kind == "curious_ask_due":
@@ -426,7 +417,7 @@ async def push_context(body: ContextBody) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail="invalid_scope")
     current = versions[body.scope].get(body.context_id, -1)
     if body.version < current:
-        return {"accepted": False, "reason": "stale_version", "current_version": current}
+        raise HTTPException(status_code=409, detail={"accepted": False, "reason": "stale_version", "current_version": current})
     if body.version == current:
         return {"accepted": True, "duplicate": True, "current_version": current}
     contexts[body.scope][body.context_id] = body.payload
@@ -439,21 +430,35 @@ async def tick(body: TickBody) -> dict[str, Any]:
     actions: list[dict[str, Any]] = []
     for trigger_id in body.available_triggers[:20]:
         trigger = contexts["trigger"].get(trigger_id)
-        if not trigger:
+        if not isinstance(trigger, dict):
+            continue
+        if not isinstance(trigger.get("payload", {}), dict):
             continue
         suppression = trigger.get("suppression_key")
+        if suppression is not None and not isinstance(suppression, str):
+            continue
         if suppression and suppression in sent_suppressions:
             continue
         merchant_id = trigger.get("merchant_id") or trigger.get("payload", {}).get("merchant_id")
+        if not isinstance(merchant_id, str):
+            continue
         merchant = contexts["merchant"].get(merchant_id)
         if not merchant:
             continue
         customer_id = trigger.get("customer_id") or trigger.get("payload", {}).get("customer_id")
+        if customer_id is not None and not isinstance(customer_id, str):
+            continue
         customer = contexts["customer"].get(customer_id) if customer_id else None
-        category = contexts["category"].get(merchant.get("category_slug", ""), {})
-        action = compose(category, merchant, trigger, customer)
+        if (trigger.get("scope") == "customer" or customer_id) and not customer:
+            continue
+        category_slug = merchant.get("category_slug", "")
+        category = contexts["category"].get(category_slug, {}) if isinstance(category_slug, str) else {}
+        try:
+            action = compose(category, merchant, trigger, customer)
+        except (TypeError, ValueError, KeyError, AttributeError, IndexError):
+            continue
         conversation_id = f"conv_{merchant_id}_{trigger_id}_{uuid.uuid4().hex[:6]}"
-        action.update({"conversation_id": conversation_id, "merchant_id": merchant_id, "customer_id": customer_id, "trigger_id": trigger_id, "template_name": "vera_first_touch_v1", "template_params": []})
+        action.update({"conversation_id": conversation_id, "merchant_id": merchant_id, "customer_id": customer_id, "trigger_id": trigger_id, "template_name": "vera_first_touch_v1", "template_params": [action["body"]]})
         actions.append(action)
         if suppression:
             sent_suppressions.add(suppression)
@@ -466,7 +471,9 @@ async def reply(body: ReplyBody) -> dict[str, Any]:
     message = body.message.strip()
     lowered = message.lower()
     prior = conversation_messages[body.conversation_id]
-    if any(word in lowered for word in ("stop", "spam", "not interested", "unsubscribe", "don't message", "do not message")):
+    if not message:
+        return {"action": "wait", "wait_seconds": 900, "rationale": "Empty reply."}
+    if re.search(r"\b(stop|no|unsubscribe|spam)\b|not interested|don't message|do not message", lowered):
         return {"action": "end", "rationale": "Merchant opted out or expressed hostility."}
     if is_auto_reply(message):
         auto_count = sum(is_auto_reply(item) for item in prior) + 1
@@ -474,7 +481,13 @@ async def reply(body: ReplyBody) -> dict[str, Any]:
         if auto_count >= 2:
             return {"action": "end", "rationale": "Repeated automated reply detected; ending to avoid wasting turns."}
         return {"action": "wait", "wait_seconds": 1800, "rationale": "Likely automated reply; waiting for a human response."}
-    if any(phrase in lowered for phrase in ("yes", "let's do it", "lets do it", "what's next", "whats next", "proceed", "go ahead")):
+    if re.search(r"\b(later|tomorrow|busy|wait)\b", lowered):
+        return {"action": "wait", "wait_seconds": 1800, "rationale": "The recipient asked for time."}
+    if re.search(r"\b(gst|loan|weather|movie|joke)\b", lowered):
+        return {"action": "end", "rationale": "Request is outside merchant engagement scope."}
+    if re.search(r"\byes\b", lowered) and re.search(r"\b(if|but|unless|provided)\b", lowered):
+        return {"action": "send", "body": "Thanks. What condition would you like us to address before proceeding?", "cta": "open_ended", "rationale": "Clarifying a conditional response."}
+    if re.search(r"\byes\b|\blet'?s do it\b|\bproceed\b|\bgo ahead\b", lowered):
         response = "Done — I’m moving this into action mode. I’ll prepare the draft/checklist from the context already shared; reply with any one detail you want changed."
         prior.append(response)
         return {"action": "send", "body": response, "cta": "open_ended", "rationale": "Clear commitment detected, so the bot switches from qualification to action."}
